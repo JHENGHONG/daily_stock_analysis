@@ -5,13 +5,25 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 import yfinance as yf
 
+# 每檔股票的專屬色條（十六進位 RGB，可依喜好自行更換）
+STOCK_COLORS = {
+    "0050.TW": 0x1E88E5,  # 藍
+    "2330.TW": 0xE53935,  # 紅
+    "2454.TW": 0xFB8C00,  # 橘
+    "2317.TW": 0x8E24AA,  # 紫
+    "SOXQ":    0x00ACC1,  # 青
+    "QQQ":     0x43A047,  # 綠
+    "NVDA":    0x76B900,  # 輝達綠
+    "TSM":     0xD81B60,  # 桃紅
+}
+
 def get_fx_snapshot() -> str:
     pairs = {
         "USD/TWD": "TWD=X",
         "USD/JPY": "JPY=X",
         "JPY/TWD": "JPYTWD=X",
     }
-    lines = ["💱 匯率快照"]
+    lines = ["💱 **匯率快照**"]
     for label, ticker in pairs.items():
         try:
             hist = yf.Ticker(ticker).history(period="5d")
@@ -46,52 +58,93 @@ def load_latest_reports(report_dir: str = "reports", max_chars: int = 25000) -> 
         total += len(block)
     return "".join(chunks)
 
-def summarize_with_gemini(raw_text: str) -> str:
+def summarize_with_gemini(raw_text: str) -> dict:
     api_key = os.environ["GEMINI_API_KEY"]
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    tw_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-    prompt = f"""你是台美股盤前摘要助手。請將以下報告整理成適合 Discord 閱讀的「每日台美股精簡總覽」：
-1. 一律使用台灣慣用繁體中文（停損、均線、本益比、報酬率），不要出現簡體字。
-2. 先列出精簡 Markdown 表格，欄位為：代碼 | 趨勢/評分 | 核心建議 | 支撐/壓力。
-3. 表格下方條列 3～5 個今日最該留意的風險或關鍵事件。
-4. 總字數控制在 1,500 字以內。
+    prompt = f"""你是台美股盤前摘要助手。請將以下報告整理成 JSON 格式，不要加任何多餘說明或 markdown 標記：
+{{
+  "stocks": [
+    {{
+      "code": "股票代碼（例如 2330.TW 或 NVDA）",
+      "name": "簡短中文名稱",
+      "trend": "偏多/中性/偏空（評分）",
+      "advice": "一句話核心操作結論",
+      "levels": "支撐 XX / 壓力 XX（無明確數值則寫暫無）"
+    }}
+  ],
+  "risks": [
+    "今日最該留意的風險或事件（3～5 條）"
+  ]
+}}
+要求：一律使用台灣慣用繁體中文（停損、均線、本益比、報酬率），不要出現簡體字。
 
 {raw_text}"""
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
     req = urllib.request.Request(
         url,
-        data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         result = json.loads(resp.read().decode("utf-8"))
-    text = result["candidates"][0]["content"]["parts"][0]["text"].strip()
-    return f"📊 台美股每日精簡摘要（{tw_now}）\n\n{text}"
 
-def send_discord(msg: str):
+    raw_json = result["candidates"][0]["content"]["parts"][0]["text"].strip()
+    return json.loads(raw_json)
+
+def send_discord_embeds(fx_text: str, data: dict):
     webhook_url = os.environ["DISCORD_WEBHOOK_URL"]
-    # Discord 單則上限 2000 字元，每 1900 字自動分段送出
-    for i in range(0, len(msg), 1900):
-        chunk = msg[i : i + 1900]
-        req = urllib.request.Request(
-            webhook_url,
-            data=json.dumps({"content": chunk}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "daily-stock-analysis-bot",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            print("Discord 推送狀態:", resp.status)
+    tw_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+
+    embeds = []
+    # 每檔股票一張專屬顏色卡片（Discord 單則最多 10 張 Embed，8 檔＋1 張風險剛剛好）
+    for s in data.get("stocks", [])[:8]:
+        code = s.get("code", "").strip()
+        color = STOCK_COLORS.get(code, 0x607D8B)
+        embeds.append({
+            "title": f"{code} {s.get('name', '')}".strip(),
+            "color": color,
+            "description": (
+                f"**趨勢：** {s.get('trend', '暫無')}\n"
+                f"**建議：** {s.get('advice', '暫無')}\n"
+                f"**點位：** {s.get('levels', '暫無')}"
+            ),
+        })
+
+    # 最後一張放今日關鍵留意（黃色警示色條）
+    risks = data.get("risks", [])
+    if risks:
+        embeds.append({
+            "title": "⚠️ 今日關鍵留意",
+            "color": 0xFBC02D,
+            "description": "\n".join(f"• {r}" for r in risks),
+        })
+
+    payload = {
+        "content": f"📊 **台美股每日精簡摘要（{tw_now}）**\n{fx_text}",
+        "embeds": embeds,
+    }
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "daily-stock-analysis-bot",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        print("Discord Embed 推送狀態:", resp.status)
 
 if __name__ == "__main__":
     fx = get_fx_snapshot()
     raw = load_latest_reports("reports")
-    summary = f"{fx}\n\n{summarize_with_gemini(raw)}"
-    print(summary)
+    summary_data = summarize_with_gemini(raw)
     if os.environ.get("DISCORD_WEBHOOK_URL"):
-        send_discord(summary)
+        send_discord_embeds(fx, summary_data)
